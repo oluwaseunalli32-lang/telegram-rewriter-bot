@@ -4,7 +4,7 @@ import re
 import base64
 import logging
 import tempfile
-from typing import Optional, List, Tuple, Dict
+from typing import Optional, List, Tuple
 
 import cv2
 import numpy as np
@@ -41,22 +41,10 @@ CAPTION_MENTIONS = (
     "@PrimeAnalysiss",
 )
 
-# Optional source-specific watermark style.
-# Format:
-# WATERMARK_PROFILES=-100111:cappersfree,-100222:pickssman,-100333:both
-# If omitted, "both" is used so unknown/new channels are still supported.
-PROFILE_RAW = os.getenv("WATERMARK_PROFILES", "").strip()
-WATERMARK_PROFILES: Dict[int, str] = {}
-if PROFILE_RAW:
-    for item in PROFILE_RAW.replace(";", ",").split(","):
-        item = item.strip()
-        if not item or ":" not in item:
-            continue
-        channel_part, profile = item.split(":", 1)
-        try:
-            WATERMARK_PROFILES[int(channel_part.strip())] = profile.strip().lower()
-        except ValueError:
-            logger.warning("⚠️ Ignoring invalid WATERMARK_PROFILES entry: %r", item)
+# Watermark handling is channel-independent. WATERMARK_PROFILES is no longer
+# required: every source is checked for Cappersfree.com, legacy Cappersfree,
+# and Pickssman branding on every image-cleanup request.
+
 
 client = (
     AsyncOpenAI(api_key=OPENAI_API_KEY, max_retries=0)
@@ -114,17 +102,8 @@ async def rewrite_text(original_text: Optional[str]) -> Optional[str]:
 # ============================================================
 
 def get_watermark_profile(source_channel: Optional[int]) -> str:
-    if source_channel is not None:
-        profile = WATERMARK_PROFILES.get(int(source_channel))
-        if profile:
-            return profile
-
-    # Existing source channel is known to be Cappersfree.
-    if source_channel == -1003593544389:
-        return "cappersfree"
-
-    # Unknown/new channels default to both watermark families.
-    return "both"
+    """Legacy compatibility helper: cleanup is now automatic for every source."""
+    return "auto"
 
 
 # ============================================================
@@ -201,33 +180,30 @@ def likely_has_watermark(
     image: Image.Image,
     source_channel: Optional[int] = None,
 ) -> bool:
+    """Collect colour clues, but never let a colour heuristic skip cleanup.
+
+    Cappersfree.com can change its logo, colour, opacity or placement. A
+    red/blue/green threshold is not reliable enough to decide that an image is
+    clean. Every image from a monitored source is therefore sent for visual
+    inspection by the image model, which is instructed to remove all supported
+    watermark families and otherwise preserve the image.
+    """
     bgr = _to_bgr(image)
     red = red_signal_ratio(bgr)
     blue = blue_signal_ratio(bgr)
     green = green_signal_ratio(bgr)
-    profile = get_watermark_profile(source_channel)
 
     logger.info(
-        "🔎 Watermark signals | source=%s profile=%s red=%.4f%% blue=%.4f%% green=%.4f%%",
+        "🔎 Watermark scan | source=%s | red=%.4f%% blue=%.4f%% green=%.4f%% | AI visual inspection=ON",
         source_channel,
-        profile,
         red * 100,
         blue * 100,
         green * 100,
     )
 
-    if profile == "cappersfree":
-        return red >= 0.00015 or green >= 0.00008
-
-    if profile == "pickssman":
-        return blue >= 0.00008
-
-    # both / auto
-    return (
-        red >= 0.00015
-        or blue >= 0.00008
-        or green >= 0.00008
-    )
+    # Do not gate cleanup on colour. Watermarks may be text-only, grey,
+    # white, transparent, or use a newly changed brand colour.
+    return True
 
 
 # ============================================================
@@ -317,17 +293,29 @@ def _restore_original_dimensions(
 # PROMPTS
 # ============================================================
 
-CAPPPERSFREE_INSTRUCTIONS = (
-    "Remove every visible Cappersfree watermark and branding: "
-    "@cappersfree text, faint/repeating cappersfree patterns, "
-    "the CF circular/logo graphic, and any Cappersfree branding "
-    "wherever it occurs in the image."
+CAPPERSFREE_INSTRUCTIONS = (
+    "Remove ALL visible Cappersfree-family branding wherever it appears, "
+    "including the exact text 'Cappersfree.com', 'cappersfree.com', "
+    "'www.cappersfree.com', '@cappersfree', the words 'Cappersfree' or "
+    "'Cappers Free', the CF circular/emblem logo, updated or alternate "
+    "Cappersfree.com logos, faint/transparent/repeating patterns, tiled "
+    "watermarks, small corner marks, diagonal overlays, and any other "
+    "recognizable Cappersfree or Cappersfree.com watermark. Do not assume "
+    "the old logo, colour, size, font, or position."
 )
 
 PICKSSMAN_INSTRUCTIONS = (
-    "Remove every visible Pickssman watermark and branding: "
-    "@pickssman text, blue/indigo Pickssman watermark text, "
-    "and the t.me/cappersfree_247 watermark/link graphic wherever it occurs."
+    "Remove ALL visible Pickssman branding wherever it appears, including "
+    "'Pickssman', '@pickssman', blue/indigo Pickssman text or logos, and "
+    "the 't.me/cappersfree_247' watermark/link graphic wherever it occurs."
+)
+
+ALL_WATERMARK_INSTRUCTIONS = (
+    "Inspect the complete image and remove every occurrence of BOTH "
+    "Cappersfree/Cappersfree.com branding AND Pickssman branding. Do not "
+    "select only one brand based on the source channel. An image may contain "
+    "either brand, both brands, a changed/new logo, text-only branding, or "
+    "no watermark at all. Remove all recognized watermark variants if present."
 )
 
 COMMON_PRESERVE_INSTRUCTIONS = (
@@ -342,19 +330,22 @@ COMMON_PRESERVE_INSTRUCTIONS = (
 )
 
 
-def build_clean_prompt(profile: str, motion: bool = False) -> str:
-    if profile == "cappersfree":
-        branding = CAPPPERSFREE_INSTRUCTIONS
-    elif profile == "pickssman":
-        branding = PICKSSMAN_INSTRUCTIONS
-    else:
-        branding = CAPPPERSFREE_INSTRUCTIONS + " " + PICKSSMAN_INSTRUCTIONS
+def build_clean_prompt(profile: str = "auto", motion: bool = False) -> str:
+    """Build one channel-independent prompt covering every known watermark."""
+    branding = (
+        ALL_WATERMARK_INSTRUCTIONS
+        + " "
+        + CAPPERSFREE_INSTRUCTIONS
+        + " "
+        + PICKSSMAN_INSTRUCTIONS
+    )
 
     motion_note = ""
     if motion:
         motion_note = (
             " This is a representative frame extracted from an animation/video. "
-            "Remove any pulsing, scaling, partially formed or fully formed CF logo from the frame."
+            "Inspect the frame for static, moving, pulsing, scaling, partially "
+            "formed or fully formed versions of any of the watermark families."
         )
 
     return (
@@ -363,6 +354,8 @@ def build_clean_prompt(profile: str, motion: bool = False) -> str:
         + motion_note
         + " "
         + COMMON_PRESERVE_INSTRUCTIONS
+        + " If none of these watermarks is present, preserve the source image "
+        "faithfully and do not invent, add, or alter branding or legitimate content."
     )
 
 
@@ -489,7 +482,12 @@ async def remove_watermarks_from_bytes(
         return None
 
     profile = get_watermark_profile(source_channel)
-    prompt = build_clean_prompt(profile, motion=False)
+    logger.info(
+        "🧹 Running channel-independent Cappersfree.com + Cappersfree + Pickssman cleanup | source=%s | configured_profile=%s",
+        source_channel,
+        profile,
+    )
+    prompt = build_clean_prompt("auto", motion=False)
 
     return await _openai_edit_one(
         image_bytes,
@@ -515,17 +513,12 @@ async def regenerate_image_from_bytes(
 # ============================================================
 
 def _frame_score(frame: Image.Image, source_channel: Optional[int]) -> float:
+    """Rank frames using all known colour families, never one source profile."""
     bgr = _to_bgr(frame)
     red = red_signal_ratio(bgr)
     blue = blue_signal_ratio(bgr)
     green = green_signal_ratio(bgr)
-    profile = get_watermark_profile(source_channel)
-
-    if profile == "cappersfree":
-        return red + 0.8 * green
-    if profile == "pickssman":
-        return blue
-    return red + blue + 0.6 * green
+    return red + blue + green
 
 
 def _pil_frame_to_png_bytes(frame: Image.Image) -> bytes:
@@ -652,16 +645,9 @@ async def remove_watermarks_from_gif_bytes(
     if frame is None:
         return None
 
-    if not likely_has_watermark(frame, source_channel):
-        logger.info("✅ GIF frame has no convincing watermark signal")
-        return None
-
     return await _openai_edit_one(
         _pil_frame_to_png_bytes(frame),
-        build_clean_prompt(
-            get_watermark_profile(source_channel),
-            motion=True,
-        ),
+        build_clean_prompt("auto", motion=True),
         filename,
     )
 
@@ -675,16 +661,9 @@ async def remove_watermarks_from_video_bytes(
     if frame is None:
         return None
 
-    if not likely_has_watermark(frame, source_channel):
-        logger.info("✅ MP4 frame has no convincing watermark signal")
-        return None
-
     return await _openai_edit_one(
         _pil_frame_to_png_bytes(frame),
-        build_clean_prompt(
-            get_watermark_profile(source_channel),
-            motion=True,
-        ),
+        build_clean_prompt("auto", motion=True),
         filename,
     )
 
