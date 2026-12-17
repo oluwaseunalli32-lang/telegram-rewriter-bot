@@ -62,9 +62,18 @@ if SOURCE_CHANNELS_RAW:
             SOURCE_CHANNELS.append(channel_id)
 else:
     # Backward compatibility with the old single-channel variable.
-    SOURCE_CHANNELS = [
-        int(os.getenv("SOURCE_CHANNEL", "-1003593544389"))
-    ]
+    # If neither SOURCE_CHANNELS nor SOURCE_CHANNEL is configured,
+    # monitor the four currently configured source channels by default.
+    legacy_source = os.getenv("SOURCE_CHANNEL", "").strip()
+    if legacy_source:
+        SOURCE_CHANNELS = [int(legacy_source)]
+    else:
+        SOURCE_CHANNELS = [
+            -1003593544389,
+            -1001221034321,
+            -1004380133751,
+            -1004466131466,
+        ]
 
 TARGET_CHANNEL = int(
     os.getenv("TARGET_CHANNEL", "-1004415621706")
@@ -73,6 +82,10 @@ TARGET_CHANNEL = int(
 POLL_INTERVAL = max(
     1,
     int(os.getenv("POLL_INTERVAL", "3")),
+)
+FAILED_MESSAGE_RETRY_INTERVAL = max(
+    10,
+    int(os.getenv("FAILED_MESSAGE_RETRY_INTERVAL", "60")),
 )
 
 try:
@@ -263,7 +276,7 @@ async def send_single(message, source_channel):
         )
 
         logger.info(
-            "📨 New source message %s | source=%s | profile=%s | type=%s | file=%s",
+            "📨 New source message %s | source=%s | cleanup=%s | type=%s | file=%s",
             message.id,
             source_channel,
             get_watermark_profile(source_channel),
@@ -318,21 +331,12 @@ async def send_single(message, source_channel):
                     filename,
                 )
 
-            logger.info(
-                "📌 Posting original still for %s from %s",
+            logger.error(
+                "🛑 Cleanup failed for still %s from %s. Original image will NOT be reposted; message remains pending for retry.",
                 message.id,
                 source_channel,
             )
-
-            await bot.send_photo(
-                TARGET_CHANNEL,
-                photo=BufferedInputFile(
-                    original,
-                    filename=filename,
-                ),
-                caption=caption,
-            )
-            return True
+            return False
 
         # --------------------------------------------------------
         # GIF / VIDEO -> ONE CLEAN STILL
@@ -406,7 +410,7 @@ async def process_album(messages, source_channel):
     )
 
     logger.info(
-        "📦 Processing album from %s | %d items | profile=%s",
+        "📦 Processing album from %s | %d items | cleanup=%s",
         source_channel,
         len(messages),
         get_watermark_profile(source_channel),
@@ -443,8 +447,14 @@ async def process_album(messages, source_channel):
                 filename,
                 source_channel,
             )
-            final = cleaned or original
-            photo_outputs.append((final, filename))
+            if not cleaned:
+                logger.error(
+                    "🛑 Cleanup failed for album item %s from %s. Original item will NOT be reposted.",
+                    msg.id,
+                    source_channel,
+                )
+                return False
+            photo_outputs.append((cleaned, filename))
 
         elif media_type == "animation":
             cleaned = await remove_watermarks_from_gif_bytes(
@@ -580,7 +590,7 @@ async def process_channel(source_channel):
             )
 
     logger.info(
-        "📡 Polling source %s starting after %s | profile=%s",
+        "📡 Polling source %s starting after %s | cleanup=%s",
         source_channel,
         last_id or 0,
         get_watermark_profile(source_channel),
@@ -588,6 +598,7 @@ async def process_channel(source_channel):
 
     while True:
         try:
+            retry_delay = POLL_INTERVAL
             messages = await user_client.get_messages(
                 source_channel,
                 min_id=last_id or 0,
@@ -658,10 +669,12 @@ async def process_channel(source_channel):
                             )
                         else:
                             logger.warning(
-                                "⏸️ Message %s from %s remains pending because posting failed.",
+                                "⏸️ Message %s from %s remains pending. Retrying after %s seconds.",
                                 msg.id,
                                 source_channel,
+                                FAILED_MESSAGE_RETRY_INTERVAL,
                             )
+                            retry_delay = FAILED_MESSAGE_RETRY_INTERVAL
                             break
 
                     else:
@@ -693,13 +706,15 @@ async def process_channel(source_channel):
                             )
                         else:
                             logger.warning(
-                                "⏸️ Album starting at %s from %s remains pending because posting failed.",
+                                "⏸️ Album starting at %s from %s remains pending. Retrying after %s seconds.",
                                 first,
                                 source_channel,
+                                FAILED_MESSAGE_RETRY_INTERVAL,
                             )
+                            retry_delay = FAILED_MESSAGE_RETRY_INTERVAL
                             break
 
-            await asyncio.sleep(POLL_INTERVAL)
+            await asyncio.sleep(retry_delay)
 
         except asyncio.CancelledError:
             raise
@@ -739,7 +754,7 @@ async def main():
     )
 
     logger.info(
-        "🧹 Watermark removal: ENABLED"
+        "🧹 Watermark removal: ENABLED (channel-independent: Cappersfree.com + Cappersfree + Pickssman)"
     )
 
     logger.info(
@@ -819,7 +834,7 @@ async def main():
         active_source_channels.append(source_channel)
 
         logger.info(
-            "✅ Source resolved: %s | id=%s | profile=%s",
+            "✅ Source resolved: %s | id=%s | cleanup=%s",
             getattr(entity, "title", None) or source_channel,
             source_channel,
             get_watermark_profile(source_channel),
