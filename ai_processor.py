@@ -25,10 +25,12 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2").strip()
 OPENAI_IMAGE_QUALITY = os.getenv("OPENAI_IMAGE_QUALITY", "low").strip().lower()
 
-GENERATE_VARIATIONS = os.getenv("GENERATE_VARIATIONS", "true").strip().lower() in {
+# Variations are disabled by default. The main bot posts only the cleaned
+# image, not additional AI-generated versions.
+GENERATE_VARIATIONS = os.getenv("GENERATE_VARIATIONS", "false").strip().lower() in {
     "1", "true", "yes", "on"
 }
-VARIATION_COUNT = max(1, min(4, int(os.getenv("VARIATION_COUNT", "4"))))
+VARIATION_COUNT = 1
 
 # Caption handling: source/target mentions are removed entirely.
 # NEW_MENTION is intentionally ignored for captions so no replacement mention
