@@ -11,6 +11,7 @@ load_dotenv()
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.errors import AuthKeyDuplicatedError
 from telethon.tl.types import (
     MessageMediaPhoto,
     DocumentAttributeFilename,
@@ -100,6 +101,94 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+# A single Telethon client is shared by all source pollers.  Protect reconnects
+# so simultaneous polling failures do not repeatedly tear down a healthy socket.
+telegram_connection_lock = asyncio.Lock()
+telegram_connection_generation = 0
+
+
+class TelegramSessionInvalidError(RuntimeError):
+    """Raised when Telegram has revoked/invalidated the StringSession."""
+
+
+async def ensure_telegram_connected():
+    """Reconnect the shared Telethon client after a temporary network drop."""
+    global telegram_connection_generation
+
+    if user_client is None:
+        raise RuntimeError("Telegram user client is not configured.")
+
+    async with telegram_connection_lock:
+        if user_client.is_connected():
+            return
+
+        logger.warning("🔌 Telegram connection is down; reconnecting...")
+        await user_client.connect()
+
+        if not user_client.is_connected():
+            raise ConnectionError("Telethon did not reconnect successfully.")
+
+        if not await user_client.is_user_authorized():
+            raise TelegramSessionInvalidError(
+                "Telegram StringSession is no longer authorized. Generate a new session."
+            )
+
+        telegram_connection_generation += 1
+        logger.info("✅ Telegram user client reconnected.")
+
+
+async def telegram_request(operation, description="Telegram request", attempts=3):
+    """Run a Telethon operation with bounded transport-error recovery."""
+    global telegram_connection_generation
+
+    for attempt in range(1, attempts + 1):
+        request_generation = telegram_connection_generation
+
+        try:
+            await ensure_telegram_connected()
+            request_generation = telegram_connection_generation
+            return await operation()
+        except AuthKeyDuplicatedError as exc:
+            logger.critical(
+                "Telegram invalidated this session because it was used from "
+                "multiple IPs/instances. Stop every other bot instance and "
+                "generate a fresh TELEGRAM_SESSION."
+            )
+            raise TelegramSessionInvalidError(
+                "Telegram StringSession was invalidated (AuthKeyDuplicatedError). "
+                "A fresh StringSession is required."
+            ) from exc
+        except (ConnectionError, OSError, asyncio.TimeoutError) as exc:
+            logger.warning(
+                "⚠️ %s lost its connection (attempt %d/%d): %s",
+                description, attempt, attempts, exc,
+            )
+
+            # Only the first poller observing this connection generation resets
+            # it. Other pollers wait and reuse the newly established connection.
+            async with telegram_connection_lock:
+                if telegram_connection_generation == request_generation:
+                    try:
+                        if user_client.is_connected():
+                            await user_client.disconnect()
+                    except Exception:
+                        logger.debug("Error while closing stale Telegram connection", exc_info=True)
+
+                    await user_client.connect()
+                    if not user_client.is_connected():
+                        raise ConnectionError("Telethon reconnect attempt failed.")
+                    if not await user_client.is_user_authorized():
+                        raise TelegramSessionInvalidError(
+                            "Telegram StringSession is no longer authorized. Generate a new session."
+                        )
+                    telegram_connection_generation += 1
+                    logger.info("✅ Telegram connection restored.")
+
+            if attempt >= attempts:
+                raise
+            await asyncio.sleep(min(2 ** attempt, 8))
+
 
 # ============================================================
 # TELEGRAM CLIENT
@@ -213,7 +302,10 @@ def get_media_type(message):
 
 async def download_media(message):
     buf = io.BytesIO()
-    await user_client.download_media(message, file=buf)
+    await telegram_request(
+        lambda: user_client.download_media(message, file=buf),
+        description=f"download media for message {getattr(message, 'id', '?')}",
+    )
     return buf.getvalue()
 
 
@@ -374,6 +466,8 @@ async def send_single(message, source_channel):
         )
         return True
 
+    except TelegramSessionInvalidError:
+        raise
     except Exception:
         logger.exception(
             "❌ Failed processing message %s from source %s",
@@ -554,24 +648,39 @@ async def process_channel(source_channel):
     last_id = get_last_processed(source_channel)
 
     if last_id is None:
-        latest = await user_client.get_messages(
-            source_channel,
-            limit=1,
-        )
+        while last_id is None:
+            try:
+                latest = await telegram_request(
+                    lambda: user_client.get_messages(source_channel, limit=1),
+                    description=f"read initial position for source {source_channel}",
+                    attempts=5,
+                )
+            except TelegramSessionInvalidError:
+                raise
+            except Exception:
+                logger.exception(
+                    "⚠️ Could not read initial position for source %s; will retry.",
+                    source_channel,
+                )
+                await asyncio.sleep(max(POLL_INTERVAL, 5))
+                continue
 
-        if latest:
-            last_id = latest[0].id
-            set_last_processed(
-                source_channel,
-                last_id,
-            )
+            if latest:
+                last_id = latest[0].id
+                set_last_processed(
+                    source_channel,
+                    last_id,
+                )
 
-            logger.info(
-                "📌 Source %s initial position set to message %s. "
-                "Existing posts will not be replayed.",
-                source_channel,
-                last_id,
-            )
+                logger.info(
+                    "📌 Source %s initial position set to message %s. "
+                    "Existing posts will not be replayed.",
+                    source_channel,
+                    last_id,
+                )
+            else:
+                # An empty channel is still safe to poll from message ID zero.
+                last_id = 0
 
     logger.info(
         "📡 Polling source %s starting after %s | cleanup=%s",
@@ -583,11 +692,14 @@ async def process_channel(source_channel):
     while True:
         try:
             retry_delay = POLL_INTERVAL
-            messages = await user_client.get_messages(
-                source_channel,
-                min_id=last_id or 0,
-                limit=100,
-                reverse=True,
+            messages = await telegram_request(
+                lambda: user_client.get_messages(
+                    source_channel,
+                    min_id=last_id or 0,
+                    limit=100,
+                    reverse=True,
+                ),
+                description=f"poll source {source_channel}",
             )
 
             if messages:
@@ -700,7 +812,7 @@ async def process_channel(source_channel):
 
             await asyncio.sleep(retry_delay)
 
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, TelegramSessionInvalidError):
             raise
 
         except Exception:
@@ -802,9 +914,12 @@ async def main():
 
     for source_channel in SOURCE_CHANNELS:
         try:
-            entity = await user_client.get_entity(
-                source_channel,
+            entity = await telegram_request(
+                lambda: user_client.get_entity(source_channel),
+                description=f"resolve source {source_channel}",
             )
+        except TelegramSessionInvalidError:
+            raise
         except Exception as exc:
             logger.error(
                 "⚠️ Source %s could not be resolved and will be skipped: %s",
@@ -834,8 +949,9 @@ async def main():
         active_source_channels,
     )
 
-    target_entity = await user_client.get_entity(
-        TARGET_CHANNEL,
+    target_entity = await telegram_request(
+        lambda: user_client.get_entity(TARGET_CHANNEL),
+        description=f"resolve target {TARGET_CHANNEL}",
     )
 
     logger.info(
