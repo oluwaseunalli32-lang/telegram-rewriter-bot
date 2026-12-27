@@ -29,9 +29,6 @@ from ai_processor import (
     remove_watermarks_from_bytes,
     remove_watermarks_from_video_bytes,
     remove_watermarks_from_gif_bytes,
-    generate_variations_from_clean_image,
-    GENERATE_VARIATIONS,
-    VARIATION_COUNT,
     get_watermark_profile,
 )
 
@@ -234,36 +231,23 @@ async def prepare_caption(message):
 # ============================================================
 
 async def post_clean_outputs(clean_bytes, caption, filename):
+    """Post exactly one cleaned image for each source image."""
     if not clean_bytes:
         return False
 
-    outputs = [clean_bytes]
-
-    if GENERATE_VARIATIONS:
-        generated = await generate_variations_from_clean_image(
+    await bot.send_photo(
+        TARGET_CHANNEL,
+        photo=BufferedInputFile(
             clean_bytes,
-            filename,
-            VARIATION_COUNT,
-        )
-        if generated:
-            outputs = generated
+            filename="clean.png",
+        ),
+        caption=caption,
+    )
 
-    for index, image_bytes in enumerate(outputs):
-        out_name = (
-            "clean.png"
-            if len(outputs) == 1
-            else f"clean_variation_{index + 1}.png"
-        )
-
-        await bot.send_photo(
-            TARGET_CHANNEL,
-            photo=BufferedInputFile(
-                image_bytes,
-                filename=out_name,
-            ),
-            caption=caption if index == 0 else None,
-        )
-
+    logger.info(
+        "📤 Posted exactly one cleaned image | file=%s",
+        filename,
+    )
     return True
 
 
@@ -778,9 +762,7 @@ async def main():
     )
 
     logger.info(
-        "🧩 Four variations: %s (count=%d)",
-        "ON" if GENERATE_VARIATIONS else "OFF",
-        VARIATION_COUNT,
+        "🧩 Image variations: OFF | exactly one cleaned image per source image"
     )
 
     logger.info(
